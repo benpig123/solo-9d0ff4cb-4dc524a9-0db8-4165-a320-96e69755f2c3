@@ -51,6 +51,8 @@ def http_get(path: str, timeout: int = 60):
             return exc.code, json.loads(body), dict(exc.headers)
         except json.JSONDecodeError:
             return exc.code, {"_raw": body}, dict(exc.headers)
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+        return 0, {"_transport_error": str(exc)}, {}
 
 
 def http_post(path: str, payload: dict, timeout: int = 60):
@@ -113,6 +115,66 @@ def main() -> int:
     load_types = [e["type"] for e in sample["events"]]
     check(load_types.count("load") == 3 and load_types.count("unload") == 3,
           "sample emits 3 real loads and 3 real unloads")
+
+    # 2b) fault modes run directly against the sample ------------------------
+    print("[verify] exercising fault modes directly ...")
+    fault_runs = {}
+    for mode in ("record1", "record2", "early-exit"):
+        fp = subprocess.run([str(DIST / "bin" / "cal_sample"), "--fault", mode],
+                            capture_output=True, text=True, timeout=60,
+                            env={**os.environ,
+                                 "CAL_LIB_ROOT": str(DIST / "libs")})
+        try:
+            frep = json.loads(fp.stdout.strip().splitlines()[0])
+        except (json.JSONDecodeError, IndexError):
+            frep = {}
+        fault_runs[mode] = (fp, frep)
+        if mode in ("record1", "record2"):
+            check(fp.returncode == -4,
+                  f"sample --fault {mode} really dies of SIGILL",
+                  f"rc={fp.returncode} stderr={fp.stderr[-500:]}")
+            check(frep.get("termination", {}).get("signal_name") == "SIGILL",
+                  f"sample --fault {mode} reports SIGILL as actual cause")
+            check(frep.get("location_known") is True,
+                  f"sample --fault {mode} reports a known fault location")
+            expected_bid = old_bid if mode == "record1" else new_bid
+            check(frep.get("faulting_library", {}).get("build_id") == expected_bid,
+                  f"sample --fault {mode} Build ID is the delivered "
+                  f"{'old' if mode == 'record1' else 'new'} library")
+            check(frep.get("faulting_instruction", {}).get("virtual_address") ==
+                  "0x1120",
+                  f"sample --fault {mode} instruction virtual address")
+        else:
+            check(fp.returncode == 0 and
+                  frep.get("termination", {}).get("kind") == "clean_exit",
+                  "sample --fault early-exit exits cleanly before calibration")
+            check(frep.get("location_known") is False,
+                  "sample --fault early-exit marks location unknown")
+
+    # rerun the same faults and confirm the Build ID / virtual address do not
+    # depend on where the loader happened to map the library.
+    repeats = {}
+    for mode in ("record1", "record2"):
+        p = subprocess.run([str(DIST / "bin" / "cal_sample"), "--fault", mode],
+                           capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "CAL_LIB_ROOT": str(DIST / "libs")})
+        repeats[mode] = json.loads(p.stdout.strip().splitlines()[0])
+    for mode in ("record1", "record2"):
+        first = fault_runs[mode][1]
+        again = repeats[mode]
+        same = (
+            first.get("faulting_library", {}).get("build_id") ==
+            again.get("faulting_library", {}).get("build_id") and
+            first.get("faulting_instruction", {}).get("virtual_address") ==
+            again.get("faulting_instruction", {}).get("virtual_address")
+        )
+        check(same, f"sample --fault {mode} Build ID/VA stable across reruns")
+        # The runtime address and load bias should differ (ASLR), proving the
+        # reported values are not just the runtime address.
+        check(first.get("faulting_instruction", {}).get("runtime_address") !=
+              again.get("faulting_instruction", {}).get("runtime_address"),
+              f"sample --fault {mode} runtime address differs (ASLR active)")
+
 
     # 3) start API ------------------------------------------------------------
     print(f"[verify] starting API on port {PORT} ...")
@@ -222,6 +284,73 @@ def main() -> int:
         status, full, _ = http_get("/api/run")
         check(status == 200 and len(full.get("records", [])) == 4096 and
               full.get("completed") == 4096, "GET /api/run returns all records")
+
+        # 8b) fault endpoint over HTTP ------------------------------------
+        status, frep, fheaders = http_get("/api/fault/record1")
+        check(status == 200 and frep.get("ok") is True,
+              "GET /api/fault/record1 -> 200", str(frep)[:300])
+        check(frep.get("termination", {}).get("kind") == "signal" and
+              frep.get("termination", {}).get("signal_name") == "SIGILL" and
+              frep.get("termination", {}).get("terminated_as_expected") is True,
+              "fault record1 reports actual termination SIGILL")
+        check(frep.get("build_id") == old_bid and
+              frep.get("variant") == "old" and frep.get("load_instance") == 1,
+              "fault record1: Build ID is old mapping, instance 1",
+              f"got {frep.get('build_id')}/{frep.get('variant')}/"
+              f"{frep.get('load_instance')}")
+        check(isinstance(frep.get("virtual_address"), str) and
+              frep["virtual_address"].startswith("0x") and
+              frep.get("location_known") is True,
+              "fault record1 reports a known virtual address")
+        check(frep.get("all_checks_passed") is True,
+              "fault record1 all checks pass", json.dumps(frep.get("checks")))
+        check(fheaders.get("X-Run-Id") == frep.get("run_id"),
+              "fault record1 X-Run-Id header")
+
+        status, frep2, _ = http_get("/api/fault?mode=record2")
+        check(status == 200 and frep2.get("build_id") == new_bid and
+              frep2.get("variant") == "new" and
+              frep2.get("load_instance") == 2,
+              "fault record2: Build ID is new mapping, instance 2",
+              f"got {frep2.get('build_id')}/{frep2.get('variant')}/"
+              f"{frep2.get('load_instance')}")
+        check(frep2.get("termination", {}).get("signal_name") == "SIGILL",
+              "fault record2 reports actual termination SIGILL")
+
+        # same fault twice: Build ID + virtual address stable, runtime
+        # address/load bias differ because of ASLR / load position.
+        status, frep_again, _ = http_get("/api/fault/record1")
+        check(frep_again.get("build_id") == frep.get("build_id") and
+              frep_again.get("virtual_address") == frep.get("virtual_address"),
+              "fault record1 Build ID and VA stable across two API runs")
+        check(frep_again.get("run_id") != frep.get("run_id") and
+              frep_again.get("sample_pid") != frep.get("sample_pid"),
+              "fault rerun uses a fresh sample process")
+
+        status, fex, _ = http_get("/api/fault/early-exit")
+        check(status == 200 and fex.get("ok") is True and
+              fex.get("termination", {}).get("kind") == "clean_exit" and
+              fex.get("termination", {}).get("exit_status") == 0,
+              "fault early-exit reports clean exit 0")
+        check(fex.get("location_known") is False and
+              fex.get("build_id") is None and fex.get("virtual_address") is None,
+              "fault early-exit marks location unknown")
+
+        status, fr = http_post("/api/fault", {"mode": "record2"})
+        check(status == 200 and fr.get("build_id") == new_bid and
+              fr.get("termination", {}).get("signal_name") == "SIGILL",
+              "POST /api/fault {\"mode\":\"record2\"}")
+
+        for bad in ("/api/fault/bogus", "/api/fault", "/api/fault?mode=nope"):
+            status, br, _ = http_get(bad)
+            check(status == 400 and br.get("ok") is False,
+                  f"invalid fault request {bad} -> 400", str(br)[:200])
+
+        # the pre-existing batch diagnosis still works after a fault run.
+        status, rep, _ = http_get("/api/diagnose?record=2")
+        check(status == 200 and rep.get("calibration_value") == 102 and
+              rep.get("build_id") == new_bid,
+              "batch diagnose still works after fault requests")
 
         # 9) index page ----------------------------------------------------
         try:

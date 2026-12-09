@@ -28,8 +28,44 @@
  * every record of that generation to their fixed calibration result
  * (old = 101, new = 102), matching the incident readings.
  */
+/*
+ * Fault-injection hook used only by the diagnostic fault scenarios.  The
+ * sample arms a record number on the currently loaded instance; the next
+ * call to calibrate() with that record executes a real illegal-instruction
+ * trap *inside this library*, producing a genuine SIGILL whose faulting
+ * instruction belongs to the delivered libcal.so mapping.
+ */
+static volatile int g_fault_record = 0;
+
+void cal_set_fault_record(int record_no)
+{
+    g_fault_record = record_no;
+}
+
+/*
+ * The faulting instruction lives at the very start of this exported
+ * function.  The sample resolves it with dlsym() so it can report the
+ * instruction's ELF virtual address (runtime address minus the object's
+ * load bias), which is independent of the randomised load position.
+ */
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((noinline, naked, used, visibility("default")))
+void cal_fault_instruction(void)
+{
+    __asm__ volatile("ud2");
+}
+#else
+__attribute__((noinline, used, visibility("default")))
+void cal_fault_instruction(void)
+{
+    __builtin_trap();
+}
+#endif
+
 int calibrate(int record_no)
 {
+    if (g_fault_record != 0 && record_no == g_fault_record)
+        cal_fault_instruction();
     (void)record_no;
     return CAL_VALUE;
 }

@@ -10,6 +10,11 @@
   （由执行函数地址经 `dl_iterate_phdr` 从映射的 `PT_NOTE/NT_GNU_BUILD_ID`
   读取，而不是读文件名或编译期字符串）、**装载实例号**，以及**全批完成数**
   和经 `/proc/self/maps` 核验的**实际装卸事件**。
+- **故障诊断 API**（`/api/fault`）：调用方指定随附 ELF 样例在标定 1 号或
+  2 号时**从库内触发真实 SIGILL**，或指定在**开始标定前退出**。样例退出后
+  API 报告**实际终止原因**；发生 SIGILL 时给出**故障指令所属库的 Build ID**
+  和**该指令在 ELF 中的虚拟地址**（复跑不随装载位置变化）；提前退出则把
+  位置标为**未知**。原有批次诊断 `/api/diagnose` 照常可用。
 
 ## 事故复现时间线（每次重跑均一致）
 
@@ -65,16 +70,16 @@
 ├── run.sh                     # 无 Docker 时本地构建并启动 API
 ├── .dockerignore / .gitignore
 ├── native/
-│   ├── cal.c                  # 算法库源码（同一份，两种编译定义）
-│   ├── sample.c               # 自有 ELF 诊断样例（4096 记录 + 时间线 + JSON 输出）
+│   ├── cal.c                  # 算法库源码（同一份，两种编译定义；含故障指令）
+│   ├── sample.c               # 自有 ELF 诊断样例（批次时间线 + 故障模式 + JSON）
 │   ├── build.sh               # 构建 native/dist/{bin,libs/old,libs/new}
 │   └── dist/                  # 构建产物（build.sh / Docker 内生成）
 ├── service/
-│   ├── app.py                 # 纯标准库 HTTP API（多端口、路由别名）
-│   ├── runner.py              # 定位并每次重新执行 ELF 样例、解析 JSON
+│   ├── app.py                 # 纯标准库 HTTP API（多端口、路由别名、故障 API）
+│   ├── runner.py              # 每次重新执行 ELF 样例、解析 JSON（批次/故障）
 │   └── requirements.txt      # 无第三方依赖
 ├── tests/
-│   └── verify_e2e.py          # 53 项端到端自检（样例断言 + HTTP 全路由）
+│   └── verify_e2e.py          # 91 项端到端自检（批次 + 故障 + HTTP 全路由）
 └── README.md
 ```
 
@@ -106,6 +111,9 @@ docker compose logs -f cal-diagnostic-api
 curl http://localhost:8080/health
 curl "http://localhost:8080/api/diagnose?record=1"
 curl "http://localhost:8000/api/diagnose/2"     # 8000 同样可用
+curl "http://localhost:8080/api/fault/record1"  # 旧库执行中真实 SIGILL
+curl "http://localhost:8080/api/fault/record2"  # 新库执行中真实 SIGILL
+curl "http://localhost:8080/api/fault/early-exit"
 ```
 
 停止：`docker compose down`。
@@ -124,6 +132,11 @@ LISTEN_PORTS=8080,8000 ./run.sh  # 同时监听多个端口
 bash native/build.sh
 ./native/dist/bin/cal_sample > report.json     # 退出码 0 表示全部断言/核验通过
 python3 -m json.tool report.json | less
+
+# 故障复核（真实信号，退出码 132 = 128+SIGILL）
+./native/dist/bin/cal_sample --fault record1
+./native/dist/bin/cal_sample --fault record2
+./native/dist/bin/cal_sample --fault early-exit   # 退出码 0，位置未知
 ```
 
 ## API 说明
@@ -191,6 +204,80 @@ ELF 样例执行失败或输出非法 JSON 返回 `502` 并附样例 stderr 尾�
 重跑样例并返回**完整原始报告**（含全部 4096 条记录
 `records[{n,value,build_id,instance}]` 与全部事件），用于离线核对。
 
+### 故障诊断（本次新增）：`GET /api/fault?mode=<record1|record2|early-exit>`
+
+调用方指定随附 ELF 样例如何“出事”，每次请求仍是一个全新样例进程。
+等价形式：
+
+- `GET /api/fault/<mode>`、`GET /api/v1/fault/<mode>`
+- `GET /fault?mode=<mode>`、`GET /api/crash/<mode>`、`GET /api/sigill/<mode>`
+- `POST /api/fault`，JSON 体 `{"mode": "record1"}`
+- `mode` 也接受别名：`record1`/`record-1`/`1`、`record2`/`2`、
+  `early-exit`/`early_exit`/`exit`
+
+| mode | 样例行为 | 期望终止 | 故障库 | 指令虚拟地址 |
+|---|---|---|---|---|
+| `record1` | 1 号在**旧库**执行中触发 SIGILL：磁盘同名库此前已原子换为新版，但进程仍在执行旧映射 | 真实 SIGILL（`128+4=132`） | 旧版 Build ID A，装载实例 1 | 有（稳定值） |
+| `record2` | 2 号在**新版库**执行中触发 SIGILL | 真实 SIGILL（`128+4=132`） | 新版 Build ID B，装载实例 2 | 有（稳定值） |
+| `early-exit` | 在开始标定前干净退出（未装载任何库） | `exit 0` | `null` | `null`（位置未知） |
+
+机制：样例在目标库内预置“故障记录号”，该记录调用 `calibrate()` 时真正执行
+库内的一条非法指令（`ud2` / `__builtin_trap()`），由内核投递 **SIGILL**；
+样例的 SIGILL 处理器读取故障 `RIP`，用 `dl_iterate_phdr` 判定该地址落在哪个
+已装载对象，从其**映射的 `PT_NOTE`** 读取 Build ID，并以
+`虚拟地址 = 运行时地址 - 该对象装载偏移` 得到 ELF 内的指令地址。随后样例
+打印 JSON、恢复默认处理并**重新向自身投递该信号**，因此进程确实以
+`128+SIGILL` 终止（与现场一致），API 再以父进程 wait 状态实测并报告。
+
+响应关键字段：
+
+```json
+{
+  "ok": true,
+  "mode": "record1",
+  "termination": {
+    "kind": "signal", "signal": 4, "signal_name": "SIGILL",
+    "exit_status": null, "shell_expected": "132 (128+4)",
+    "terminated_as_expected": true
+  },
+  "termination_cause": "SIGILL (signal 4)",
+  "location_known": true,
+  "faulting_library": {
+    "name": "libcal.so", "variant": "old",
+    "build_id": "<旧版 A>", "mapping_build_id_resolved": true
+  },
+  "faulting_instruction": {
+    "virtual_address": "0x1120",
+    "file_virtual_address": "0x1120",
+    "load_bias": "0x....", "runtime_address": "0x....",
+    "load_segment_flags": "r-x"
+  },
+  "build_id": "<旧版 A>", "virtual_address": "0x1120",
+  "load_instance": 1, "variant": "old",
+  "early_exit": false, "checks": { ... }, "all_checks_passed": true
+}
+```
+
+- `termination` 是**实际终止原因**，由服务端父进程对样例子进程的 wait 状态
+  实测（不是样例自报）：SIGILL 时为 `kind=signal, signal=4, shell_expected=132`；
+  提前退出时为 `kind=clean_exit, exit_status=0`。
+- `build_id` 与 `virtual_address` 只在 `location_known=true` 时给出；
+  `early-exit` 时两者均为 `null`（`location_known=false`）。
+- `virtual_address` 是**ELF 文件虚拟地址空间**中的指令地址（运行时地址减去
+  装载偏移）。因为 `record1`/`record2` 的故障指令固定位于库内同一函数，
+  同一 mode 复跑两次该值相同，而 `load_bias` / `runtime_address` 会随
+  ASLR/装载位置变化——可据此验证“不随装载位置变化”。
+- 错误约定：未知 `mode` 返回 `400`；样例无法运行或无报告返回 `502`。
+
+手工核对故障指令地址：
+
+```bash
+readelf -sW native/dist/libs/old/libcal.so | grep cal_fault_instruction
+# 0000000000001120 ... cal_fault_instruction  -> API 的 virtual_address 应为 0x1120
+objdump -d native/dist/libs/old/libcal.so | sed -n '/<cal_fault_instruction>:/,+2p'
+#   1120:  0f 0b  ud2
+```
+
 ### `GET /`
 
 中文使用说明页（含三记录判定表与 curl 示例）。
@@ -202,9 +289,11 @@ python3 -I tests/verify_e2e.py            # 默认在 127.0.0.1:18080 起服务
 python3 -I tests/verify_e2e.py 19090      # 指定端口
 ```
 
-该脚本共 53 项检查：直接运行样例核对 1/2/3/4096 号记录与装卸事件；
-启动 API 后经 HTTP 验证三个锚点、全部路由别名、POST、边界与错误码、
-`/api/run`、说明页，以及“连续两次调用产生不同 run_id / 进程 PID”。
+该脚本共 91 项检查：直接运行样例核对 1/2/3/4096 号记录与装卸事件；
+直接运行样例的三种故障模式（真实 SIGILL 退出码 132、Build ID/虚拟地址、
+复跑稳定性、提前退出位置未知）；启动 API 后经 HTTP 验证三个锚点、全部
+路由别名、POST、边界与错误码、`/api/run`、故障 API 的三种模式与错误码、
+“连续两次调用产生不同 run_id / 进程 PID”，以及故障请求后原有批次诊断仍可用。
 
 手工核对 Build ID：
 
@@ -229,5 +318,10 @@ readelf -d native/dist/libs/new/libcal.so | grep SONAME
   “同一 Build ID、同一 inode、不同装载实例号”。
 - API 为多线程标准库服务，每个请求一个样例子进程；单次样例约 70 ms、
   JSON 约 370 KB，无缓存、无第三方依赖。
+- 故障样例同样是**真实执行库内非法指令**（`cal_fault_instruction` 中的
+  `ud2`），由 SIGILL 处理器现场解析故障地址；它不会让样例“假装”崩溃，
+  进程最终也真的以 `128+SIGILL` 终止，API 以父进程 wait 状态复核该原因。
+- 故障注入开关由库内 `cal_set_fault_record()` 设置，只在对应记录命中时触发，
+  不影响正常批次路径（`/api/diagnose` 与 `/api/run` 行为不变）。
 - 运行环境：Linux x86_64（样例按 ELF64 解析 note）；容器基础镜像
   `gcc:12-bookworm` 构建、`python:3.11-slim-bookworm` 运行。

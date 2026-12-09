@@ -47,6 +47,9 @@
 #include <time.h>
 #include <limits.h>
 #include <ftw.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/wait.h>
 
 #define TOTAL_RECORDS_DEFAULT 4096
 #define LIBRARY_BASENAME "libcal.so"
@@ -283,6 +286,234 @@ static int executed_build_id(const void *fn, char *hex, size_t hexsz)
         return 0;
     }
     return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* locator for an arbitrary runtime address (faulting instruction)     */
+/* ------------------------------------------------------------------ */
+struct addr_info_ctx {
+    uintptr_t addr;
+    char hex[128];
+    char object_name[512];
+    int found;
+    int load_segment_index;
+    uintptr_t load_bias;
+    uintptr_t file_vaddr;
+    char segment_perm[8];
+};
+
+/* Find the loaded object whose PT_LOAD segment contains the address and
+ * read that object's Build ID from its MAPPED PT_NOTE.  ``file_vaddr`` is
+ * the address expressed in the ELF file's own virtual address space
+ * (runtime address minus the load bias), so it is stable across runs. */
+static int phdr_addr_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    (void)size;
+    struct addr_info_ctx *c = (struct addr_info_ctx *)arg;
+    uintptr_t base = (uintptr_t)info->dlpi_addr;
+    uintptr_t a = c->addr;
+
+    int seg = -1;
+    int inside = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        if (p->p_type != PT_LOAD)
+            continue;
+        uintptr_t start = base + p->p_vaddr;
+        uintptr_t end = start + p->p_memsz;
+        if (a >= start && a < end) {
+            inside = 1;
+            seg = i;
+        }
+    }
+    if (!inside)
+        return 0;
+
+    c->found = 1;
+    c->load_segment_index = seg;
+    c->load_bias = base;
+    c->file_vaddr = a - base;
+    c->segment_perm[0] = '\0';
+    snprintf(c->object_name, sizeof(c->object_name), "%s", info->dlpi_name);
+
+    if (seg >= 0) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[seg];
+        snprintf(c->segment_perm, sizeof(c->segment_perm), "%c%c%c",
+                 (p->p_flags & PF_R) ? 'r' : '-',
+                 (p->p_flags & PF_W) ? 'w' : '-',
+                 (p->p_flags & PF_X) ? 'x' : '-');
+    }
+
+    c->hex[0] = '\0';
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        if (p->p_type != PT_NOTE)
+            continue;
+        const unsigned char *notes =
+            (const unsigned char *)(base + p->p_vaddr);
+        if (build_id_from_notes(notes, p->p_filesz, c->hex, sizeof(c->hex)) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int locate_runtime_addr(uintptr_t addr, struct addr_info_ctx *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->addr = addr;
+    dl_iterate_phdr(phdr_addr_cb, out);
+    return out->found ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* fault modes: real SIGILL / early exit, with a JSON crash report     */
+/* ------------------------------------------------------------------ */
+#define FAULT_NONE 0
+#define FAULT_RECORD_1 1
+#define FAULT_RECORD_2 2
+#define FAULT_EARLY_EXIT 3
+
+#define FAULT_MODE_NAMES "record1|record2|early-exit|none"
+
+static volatile sig_atomic_t g_fault_mode = FAULT_NONE;
+/* JSON-quoted run id, set before the scenario starts so the fault handler
+ * (which runs asynchronously) can include it. */
+static char g_fault_run_id_json[160] = "\"\"";
+static char g_fault_report[4096];
+
+static void restore_default(int sig)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, NULL);
+}
+
+/* Handler runs on the alternate stack so it can report even if the faulting
+ * thread exhausted its normal stack. */
+static void fault_sigaction(int sig, siginfo_t *si, void *vctx)
+{
+    ucontext_t *uc = (ucontext_t *)vctx;
+#if defined(__x86_64__)
+    uintptr_t ip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+#elif defined(__i386__)
+    uintptr_t ip = (uintptr_t)uc->uc_mcontext.gregs[REG_EIP];
+#else
+    uintptr_t ip = 0;
+#endif
+
+    const char *scenario =
+        (g_fault_mode == FAULT_RECORD_1) ? "record1" :
+        (g_fault_mode == FAULT_RECORD_2) ? "record2" : "unknown";
+    const char *fault_record_text =
+        (g_fault_mode == FAULT_RECORD_1) ? "1" :
+        (g_fault_mode == FAULT_RECORD_2) ? "2" : "null";
+    const char *variant =
+        (g_fault_mode == FAULT_RECORD_1) ? "old" :
+        (g_fault_mode == FAULT_RECORD_2) ? "new" : "unknown";
+    int load_instance = (g_fault_mode == FAULT_RECORD_1) ? 1 :
+                        (g_fault_mode == FAULT_RECORD_2) ? 2 : 0;
+    const char *sig_name = (sig == SIGILL) ? "SIGILL" :
+                           (sig == SIGSEGV) ? "SIGSEGV" :
+                           (sig == SIGBUS) ? "SIGBUS" : "SIGUNKNOWN";
+
+    /* Translate the faulting runtime address to the ELF virtual address of
+     * the loaded object and read that object's mapped Build ID. */
+    struct addr_info_ctx loc;
+    if (ip && locate_runtime_addr(ip, &loc) == 0 && loc.hex[0]) {
+        const char *why = "signal";
+        if (sig == SIGILL) {
+            why = (si && si->si_code == ILL_ILLOPN) ? "illegal_instruction" :
+                  (si && si->si_code == ILL_ILLOPC) ? "illegal_opcode" :
+                  (si && si->si_code == ILL_ILLTRP) ? "illegal_trap" : "signal";
+        }
+
+        snprintf(g_fault_report, sizeof(g_fault_report),
+            "{\"ok\":true,\"schema\":\"cal-diagnostic-fault/1\","
+            "\"run_id\":%s,\"pid\":%d,"
+            "\"scenario\":\"%s\",\"fault_record\":%s,\"interrupt_record\":null,"
+            "\"fault_injection\":{\"mode\":\"%s\",\"triggered\":true},"
+            "\"termination\":{\"kind\":\"signal\",\"signal\":%d,"
+            "\"signal_name\":\"%s\",\"exit_status\":null,\"interrupted\":true,"
+            "\"libc_fault_string_reported\":null,"
+            "\"shell_expected\":\"%d (128+%d)\",\"reason\":\"%s\"},"
+            "\"faulting_library\":{\"name\":\"%s\",\"variant\":\"%s\","
+            "\"build_id\":\"%s\",\"mapping_build_id_resolved\":true,"
+            "\"mapped_object\":%s},"
+            "\"faulting_instruction\":{\"virtual_address\":\"0x%llx\","
+            "\"file_virtual_address\":\"0x%llx\",\"load_bias\":\"0x%llx\","
+            "\"runtime_address\":\"0x%llx\",\"load_segment_index\":%d,"
+            "\"load_segment_flags\":%s,"
+            "\"address_domain\":\"ELF virtual address (runtime - load bias)\","
+            "\"stable_across_load_position\":true,"
+            "\"symbol\":\"cal_fault_instruction\"},"
+            "\"location_known\":true,"
+            "\"load_instance\":%d,\"variant\":\"%s\","
+            "\"early_exit\":false}",
+            g_fault_run_id_json, (int)getpid(), scenario, fault_record_text,
+            scenario, sig, sig_name, (int)sig + 128, sig, why, "libcal.so",
+            variant, loc.hex, json_quote(loc.object_name),
+            (unsigned long long)loc.file_vaddr,
+            (unsigned long long)loc.file_vaddr,
+            (unsigned long long)loc.load_bias,
+            (unsigned long long)ip,
+            loc.load_segment_index, json_quote(loc.segment_perm),
+            load_instance, variant);
+    } else {
+        snprintf(g_fault_report, sizeof(g_fault_report),
+            "{\"ok\":true,\"schema\":\"cal-diagnostic-fault/1\","
+            "\"run_id\":%s,\"pid\":%d,\"scenario\":\"%s\","
+            "\"fault_record\":%s,\"termination\":{\"kind\":\"signal\","
+            "\"signal\":%d,\"signal_name\":\"%s\",\"interrupted\":true,"
+            "\"reason\":\"address outside any loaded object\"},"
+            "\"faulting_library\":null,\"faulting_instruction\":null,"
+            "\"location_known\":false,\"load_instance\":%d,"
+            "\"variant\":\"%s\",\"early_exit\":false}",
+            g_fault_run_id_json, (int)getpid(), scenario, fault_record_text,
+            sig, sig_name, load_instance, variant);
+    }
+
+    fputs(g_fault_report, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+
+    /* Restore the default action, unblock the signal and kill ourselves so
+     * the process really dies by the signal (wait status = 128+signal,
+     * exactly as the field failure would appear).  Calling raise() while the
+     * signal is still blocked would merely be queued and then fall through
+     * to _exit(). */
+    restore_default(sig);
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, sig);
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+    kill(getpid(), sig);
+    _exit(128 + sig);
+}
+
+static int install_fault_handler(void)
+{
+    static char altstack[64 * 1024];
+    stack_t ss;
+    ss.ss_sp = altstack;
+    ss.ss_size = sizeof(altstack);
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0)
+        return -1;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = fault_sigaction;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGILL, &sa, NULL) != 0)
+        return -1;
+    if (sigaction(SIGSEGV, &sa, NULL) != 0)
+        return -1;
+    if (sigaction(SIGBUS, &sa, NULL) != 0)
+        return -1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -583,14 +814,39 @@ int main(int argc, char **argv)
 {
     int total = TOTAL_RECORDS_DEFAULT;
     const char *lib_root_arg = NULL;
+    const char *fault_arg = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--total") && i + 1 < argc)
             total = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lib-root") && i + 1 < argc)
             lib_root_arg = argv[++i];
+        else if (!strcmp(argv[i], "--fault") && i + 1 < argc)
+            fault_arg = argv[++i];
+        else if (!strcmp(argv[i], "--help")) {
+            fprintf(stderr,
+                    "usage: %s [--total N] [--lib-root DIR] "
+                    "[--fault " FAULT_MODE_NAMES "]\n", argv[0]);
+            return 0;
+        }
     }
     if (total < 3)
         total = TOTAL_RECORDS_DEFAULT;
+
+    if (fault_arg) {
+        if (!strcmp(fault_arg, "record1"))
+            g_fault_mode = FAULT_RECORD_1;
+        else if (!strcmp(fault_arg, "record2"))
+            g_fault_mode = FAULT_RECORD_2;
+        else if (!strcmp(fault_arg, "early-exit"))
+            g_fault_mode = FAULT_EARLY_EXIT;
+        else if (!strcmp(fault_arg, "none"))
+            g_fault_mode = FAULT_NONE;
+        else {
+            fprintf(stderr, "[sample] unknown --fault mode '%s' (use %s)\n",
+                    fault_arg, FAULT_MODE_NAMES);
+            return 2;
+        }
+    }
 
     char lib_root[PATH_MAX + 64];
     if (lib_root_arg)
@@ -631,6 +887,66 @@ int main(int argc, char **argv)
     char run_id[128];
     snprintf(run_id, sizeof(run_id), "calrun-%ld-%d-%06x",
              (long)time(NULL), getpid(), (unsigned)(rand() & 0xffffff));
+
+    /* Publish the JSON-quoted run id for the async fault handler. */
+    {
+        char *q = json_quote(run_id);
+        snprintf(g_fault_run_id_json, sizeof(g_fault_run_id_json), "%s", q);
+        free(q);
+    }
+
+    char fault_flow[64] = "none";
+    if (g_fault_mode == FAULT_RECORD_1)
+        snprintf(fault_flow, sizeof(fault_flow), "record1");
+    else if (g_fault_mode == FAULT_RECORD_2)
+        snprintf(fault_flow, sizeof(fault_flow), "record2");
+    else if (g_fault_mode == FAULT_EARLY_EXIT)
+        snprintf(fault_flow, sizeof(fault_flow), "early-exit");
+
+    if (g_fault_mode == FAULT_EARLY_EXIT) {
+        /* Deliberately stop before any calibration work: no library has
+         * been loaded yet, so the faulting location is unknown. */
+        ev_addf("\"type\":\"run_start\",\"run_id\":%s,\"started_at\":%s,"
+                "\"pid\":%d,\"total_records\":%d,\"fault_mode\":\"early-exit\"",
+                json_quote(run_id), json_quote(started), getpid(), total);
+        ev_addf("\"type\":\"early_exit\",\"before_calibration\":true,"
+                "\"reason\":\"diagnostic sample asked to exit before "
+                "calibration started\",\"libraries_loaded\":0");
+        printf("{\"ok\":true,\"schema\":\"cal-diagnostic-fault/1\","
+               "\"run_id\":%s,\"pid\":%d,\"started_at\":%s,"
+               "\"scenario\":\"early-exit\",\"fault_record\":null,"
+               "\"interrupt_record\":null,"
+               "\"fault_injection\":{\"mode\":\"early-exit\","
+               "\"triggered\":true},"
+               "\"termination\":{\"kind\":\"clean_exit\",\"signal\":null,"
+               "\"signal_name\":null,\"exit_status\":0,\"interrupted\":false,"
+               "\"reason\":\"exited before calibration started\"},"
+               "\"faulting_library\":null,\"faulting_instruction\":null,"
+               "\"location_known\":false,\"load_instance\":null,"
+               "\"variant\":null,\"early_exit\":true,\"completed\":0,"
+               "\"events\":[%s]}",
+               json_quote(run_id), getpid(), json_quote(started),
+               g_events.p ? g_events.p : "");
+        fflush(stdout);
+        free(g_events.p);
+        return 0;
+    }
+
+    if (g_fault_mode != FAULT_NONE) {
+        if (install_fault_handler() != 0) {
+            fprintf(stderr, "[sample] cannot install fault handler: %s\n",
+                    strerror(errno));
+            printf("{\"ok\":false,\"error\":%s}\n",
+                   json_quote("cannot install fault handler"));
+            return 3;
+        }
+        /* Part of "actual termination cause" for the HTTP layer: the kernel
+        * reports the fatal signal.  The SIGILL handler prints the JSON and
+        * re-raises, so the wait status stays 128+SIGILL. */
+        fprintf(stderr,
+                "[sample] fault mode=%s armed (real signal trap inside the "
+                "loaded libcal.so)\n", fault_flow);
+    }
 
     char exe_path[PATH_MAX] = "unknown";
     ssize_t er = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
@@ -723,6 +1039,59 @@ int main(int argc, char **argv)
             "\"detail\":\"calibrate resolved from old instance 1 before "
             "the same-name library swap\"", json_quote(old_bid));
 
+    /* ---- fault scenario: SIGILL inside the OLD library while its
+     *      mapping is still executing, after the same-name file on disk
+     *      has already been replaced by the new version. -------------- */
+    if (g_fault_mode == FAULT_RECORD_1) {
+        void (*arm)(int) = (void (*)(int))dlsym(h1, "cal_set_fault_record");
+        if (!arm) {
+            snprintf(errbuf, sizeof(errbuf),
+                     "dlsym cal_set_fault_record on instance 1 failed");
+            goto failed;
+        }
+        arm(1);
+        ev_addf("\"type\":\"fault_armed\",\"scenario\":\"record1\","
+                "\"record\":1,\"instance\":1,\"variant\":\"old\","
+                "\"build_id\":%s,\"about_to_swap_active_path\":true",
+                json_quote(old_bid));
+
+        /* Replace the on-disk same-name library with the new version.
+         * The old inode A stays mapped (and keeps executing). */
+        if (rename(new_file, active) != 0) {
+            snprintf(errbuf, sizeof(errbuf),
+                     "atomic swap rename failed: %s", strerror(errno));
+            goto failed;
+        }
+        struct stat st_after;
+        if (stat(active, &st_after) != 0 ||
+            st_after.st_ino != st_new.st_ino) {
+            snprintf(errbuf, sizeof(errbuf),
+                     "swap did not install new inode before fault");
+            goto failed;
+        }
+        ev_addf("\"type\":\"library_swap\",\"name\":%s,"
+                "\"method\":\"atomic_rename_replacing_active_path\","
+                "\"at_record\":1,\"active_path\":%s,"
+                "\"old\":{\"variant\":\"old\",\"build_id\":%s,\"inode\":%llu},"
+                "\"new\":{\"variant\":\"new\",\"build_id\":%s,\"inode\":%llu},"
+                "\"old_mapping_still_open\":true,"
+                "\"fault_imminent\":true",
+                json_quote(LIBRARY_BASENAME), json_quote(active),
+                json_quote(old_bid), (unsigned long long)ino_old_1,
+                json_quote(new_bid), (unsigned long long)st_new.st_ino);
+
+        fprintf(stderr,
+                "[sample] record 1 begins on old mapping after swap; "
+                "executing library now traps (SIGILL)\n");
+        fflush(stderr);
+
+        /* This really executes the old mapping's code, which traps. */
+        int v1 = cal1(1);
+        (void)v1; /* not reached: the trap terminates the process */
+        snprintf(errbuf, sizeof(errbuf), "fault did not trigger for record 1");
+        goto failed;
+    }
+
     /* ---- the swap: same path name now points at the new inode ------- */
     if (rename(new_file, active) != 0) {
         snprintf(errbuf, sizeof(errbuf), "atomic swap rename failed: %s",
@@ -803,6 +1172,30 @@ int main(int argc, char **argv)
         snprintf(errbuf, sizeof(errbuf), "dlsym calibrate on instance 2 failed");
         goto failed;
     }
+
+    /* ---- fault scenario: SIGILL inside the NEW library ------------- */
+    if (g_fault_mode == FAULT_RECORD_2) {
+        void (*arm)(int) = (void (*)(int))dlsym(h2, "cal_set_fault_record");
+        if (!arm) {
+            snprintf(errbuf, sizeof(errbuf),
+                     "dlsym cal_set_fault_record on instance 2 failed");
+            goto failed;
+        }
+        arm(2);
+        ev_addf("\"type\":\"fault_armed\",\"scenario\":\"record2\","
+                "\"record\":2,\"instance\":2,\"variant\":\"new\","
+                "\"build_id\":%s,\"about_to_execute_new_library\":true",
+                json_quote(new_bid));
+        fprintf(stderr,
+                "[sample] record 2 begins on new mapping; executing library "
+                "now traps (SIGILL)\n");
+        fflush(stderr);
+        int v2 = cal2(2);
+        (void)v2; /* not reached: the trap terminates the process */
+        snprintf(errbuf, sizeof(errbuf), "fault did not trigger for record 2");
+        goto failed;
+    }
+
     int v2 = cal2(2);
     char bid2[128] = {0};
     if (executed_build_id((void *)cal2, bid2, sizeof(bid2)) != 0) {
